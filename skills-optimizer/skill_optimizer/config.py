@@ -55,6 +55,10 @@ class OptimizerConfig:
     def validation(self) -> dict[str, Any]:
         return self.raw.get("validation", {})
 
+    @property
+    def mcp(self) -> dict[str, Any]:
+        return self.raw.get("mcp", {})
+
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
     result = copy.deepcopy(base)
@@ -87,11 +91,15 @@ def load_config(
     scopes: list[str] | None = None,
     extra_skill_roots: list[Path] | None = None,
     min_severity: str | None = None,
+    mcp_enabled: bool | None = None,
 ) -> OptimizerConfig:
     base = load_yaml(DEFAULT_CONFIG_PATH) if DEFAULT_CONFIG_PATH.exists() else {}
     if config_path is not None:
         user_cfg = load_yaml(config_path)
         base = _deep_merge(base, user_cfg)
+    if mcp_enabled is not None:
+        base.setdefault("mcp", {})
+        base["mcp"]["enabled"] = bool(mcp_enabled)
     cfg = OptimizerConfig(
         raw=base,
         project_root=(project_root or Path.cwd()).resolve(),

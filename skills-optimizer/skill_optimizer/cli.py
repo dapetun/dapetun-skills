@@ -75,6 +75,11 @@ def _shared_options() -> argparse.ArgumentParser:
         default=None,
         help="Minimum severity for clustered recommendations (default: medium)",
     )
+    parent.add_argument(
+        "--no-mcp",
+        action="store_true",
+        help="Disable MCP discovery and MCP recommendations for this run",
+    )
     return parent
 
 
@@ -175,6 +180,7 @@ def _make_config(args: argparse.Namespace):
         scopes=scopes,
         extra_skill_roots=list(args.extra_root or []),
         min_severity=getattr(args, "min_severity", None),
+        mcp_enabled=not bool(getattr(args, "no_mcp", False)),
     )
 
 

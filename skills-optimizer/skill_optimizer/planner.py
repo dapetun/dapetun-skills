@@ -10,6 +10,7 @@ from typing import Any
 from skill_optimizer.config import OptimizerConfig
 from skill_optimizer.models import (
     Finding,
+    McpServerRecord,
     OperationType,
     OptimizationPlan,
     Recommendation,
@@ -34,8 +35,11 @@ def build_plan(
     skills: list[SkillRecord],
     findings: list[Finding],
     cfg: OptimizerConfig,
+    *,
+    mcp_records: list[McpServerRecord] | None = None,
 ) -> OptimizationPlan:
     by_id = {s.skill_id: s for s in skills}
+    by_mcp_id = {m.mcp_id: m for m in (mcp_records or [])}
     min_conf = float(cfg.thresholds.get("min_confidence_report", 0.45))
     min_sev = _SEVERITY_FLOOR.get(str(cfg.min_severity).lower(), 3)
 
@@ -54,7 +58,7 @@ def build_plan(
         key=lambda f: (-severity_rank(f.severity), -f.confidence, f.finding_id),
     )
     for finding in ordered:
-        rec = _recommendation_for_finding(finding, by_id)
+        rec = _recommendation_for_finding(finding, by_id, by_mcp_id)
         if rec is None:
             continue
         if rec.operation in {OperationType.NO_CHANGE}:
@@ -62,7 +66,7 @@ def build_plan(
         if severity_rank(finding.severity) < min_sev and finding.relation != RelationType.DUPLICATE:
             # Keep critical duplicates even if filter is high; otherwise respect floor
             continue
-        key = (rec.operation.value, tuple(sorted(rec.skill_ids)))
+        key = (rec.operation.value, tuple(sorted(rec.skill_ids)), tuple(sorted(rec.mcp_ids)))
         if key in used_ops:
             continue
         used_ops.add(key)
@@ -74,6 +78,7 @@ def build_plan(
                 recommendation_id=f"rec-{uuid.uuid4().hex[:10]}",
                 operation=OperationType.NO_CHANGE,
                 skill_ids=[s.skill_id for s in skills],
+                mcp_ids=[],
                 rationale="No actionable issues above confidence/severity thresholds.",
                 expected_benefit="Preserve current skill ecosystem coherence.",
                 risks=["Missing a subtle conflict that heuristics/host review did not detect."],
@@ -90,6 +95,7 @@ def build_plan(
         plan_id=f"plan-{uuid.uuid4().hex[:12]}",
         created_at=datetime.now(timezone.utc).isoformat(),
         skill_hashes={s.skill_id: s.content_sha256 for s in skills},
+        mcp_hashes={m.mcp_id: m.entry_sha256 for m in (mcp_records or [])},
         recommendations=recommendations,
         notes=[
             "Do not merge skills based solely on textual similarity.",
@@ -101,6 +107,10 @@ def build_plan(
     )
     logger.info("Optimization plan %s with %d recommendations", plan.plan_id, len(recommendations))
     return plan
+
+
+def _entity_ids(finding: Finding) -> list[str]:
+    return list(finding.skill_ids) + list(finding.mcp_ids)
 
 
 def _cluster_findings(findings: list[Finding]) -> list[Finding]:
@@ -117,8 +127,8 @@ def _cluster_findings(findings: list[Finding]) -> list[Finding]:
         RelationType.SHADOWS,
         RelationType.DUPLICATE,
     }
-    multi = [f for f in findings if len(f.skill_ids) >= 2 and f.relation in multi_rels]
-    solo = [f for f in findings if len(f.skill_ids) < 2]
+    multi = [f for f in findings if len(_entity_ids(f)) >= 2 and f.relation in multi_rels]
+    solo = [f for f in findings if len(_entity_ids(f)) < 2]
 
     representatives: list[Finding] = []
     by_relation: dict[RelationType, list[Finding]] = {}
@@ -147,13 +157,13 @@ def _cluster_findings(findings: list[Finding]) -> list[Finding]:
                 parent[rb] = ra
 
         for finding in group_findings:
-            ids = finding.skill_ids
+            ids = _entity_ids(finding)
             for i in range(1, len(ids)):
                 union(ids[0], ids[i])
 
         groups: dict[str, list[Finding]] = {}
         for finding in group_findings:
-            root = find(finding.skill_ids[0])
+            root = find(_entity_ids(finding)[0])
             groups.setdefault(root, []).append(finding)
 
         for group in groups.values():
@@ -161,11 +171,13 @@ def _cluster_findings(findings: list[Finding]) -> list[Finding]:
                 group,
                 key=lambda f: (severity_rank(f.severity), f.confidence),
             )
-            member_ids: set[str] = set()
+            member_skill_ids: set[str] = set()
+            member_mcp_ids: set[str] = set()
             for f in group:
-                member_ids.update(f.skill_ids)
+                member_skill_ids.update(f.skill_ids)
+                member_mcp_ids.update(f.mcp_ids)
             # Защита от гигантских компонент из слабых CONFLICTS
-            if relation == RelationType.CONFLICTS and len(member_ids) > 6:
+            if relation == RelationType.CONFLICTS and len(member_skill_ids | member_mcp_ids) > 6:
                 for f in group:
                     representatives.append(f)
                 continue
@@ -175,20 +187,25 @@ def _cluster_findings(findings: list[Finding]) -> list[Finding]:
                     relation=best.relation,
                     severity=best.severity,
                     confidence=best.confidence,
-                    skill_ids=sorted(member_ids),
+                    skill_ids=sorted(member_skill_ids),
+                    mcp_ids=sorted(member_mcp_ids),
                     title=best.title
-                    if len(member_ids) <= 2
-                    else f"Cluster issue ({len(member_ids)} skills): {best.title}",
+                    if len(member_skill_ids | member_mcp_ids) <= 2
+                    else f"Cluster issue ({len(member_skill_ids | member_mcp_ids)} entities): {best.title}",
                     summary=best.summary,
                     evidence=best.evidence,
                     false_positive_risk=best.false_positive_risk,
                 )
             )
 
-    # Solo: keep one per skill_id (highest severity)
+    # Solo: keep one per skill_id/mcp_id (highest severity)
     solo_best: dict[str, Finding] = {}
     for finding in solo:
-        key = finding.skill_ids[0] if finding.skill_ids else finding.finding_id
+        key = (
+            finding.skill_ids[0]
+            if finding.skill_ids
+            else (finding.mcp_ids[0] if finding.mcp_ids else finding.finding_id)
+        )
         prev = solo_best.get(key)
         if prev is None or severity_rank(finding.severity) > severity_rank(prev.severity):
             solo_best[key] = finding
@@ -209,12 +226,78 @@ def top_actions(plan: OptimizationPlan, limit: int = 10) -> list[Recommendation]
 def _recommendation_for_finding(
     finding: Finding,
     by_id: dict[str, SkillRecord],
+    by_mcp_id: dict[str, McpServerRecord],
 ) -> Recommendation | None:
     skills = [by_id[i] for i in finding.skill_ids if i in by_id]
+    mcp_records = [by_mcp_id[i] for i in finding.mcp_ids if i in by_mcp_id]
     if not skills and finding.relation != RelationType.CONFLICTS:
-        return None
+        if not mcp_records:
+            return None
 
     rid = f"rec-{finding.finding_id}"
+
+    if finding.mcp_ids and not finding.skill_ids:
+        if finding.relation == RelationType.DUPLICATE:
+            keep = mcp_records[0] if mcp_records else None
+            return Recommendation(
+                recommendation_id=rid,
+                operation=OperationType.DISABLE_MCP_SERVER,
+                skill_ids=[],
+                mcp_ids=finding.mcp_ids,
+                rationale=finding.summary,
+                expected_benefit="Disable duplicate MCP server entries while preserving rollback safety.",
+                risks=["Disabling the wrong duplicate if names are intentionally separate aliases."],
+                verification_criteria=["Only one canonical MCP entry remains enabled per duplicate set."],
+                priority=_priority(finding),
+                patch_hints={
+                    "action": "disable",
+                    "keep_mcp_id": keep.mcp_id if keep else None,
+                },
+            )
+        if finding.relation == RelationType.SHADOWS:
+            preferred = next((m for m in mcp_records if m.scope.value == "project"), None)
+            return Recommendation(
+                recommendation_id=rid,
+                operation=OperationType.RESOLVE_MCP_SCOPE_SHADOW,
+                skill_ids=[],
+                mcp_ids=finding.mcp_ids,
+                rationale=finding.summary,
+                expected_benefit="Keep one active MCP server across scopes and reduce routing ambiguity.",
+                risks=["User-level override behavior may change."],
+                verification_criteria=["Scope shadow removed for the MCP server key."],
+                priority=_priority(finding),
+                patch_hints={
+                    "action": "prefer_scope",
+                    "prefer_mcp_id": preferred.mcp_id if preferred else None,
+                    "prefer_scope": "project",
+                },
+            )
+        return Recommendation(
+            recommendation_id=rid,
+            operation=OperationType.DISABLE_MCP_SERVER,
+            skill_ids=[],
+            mcp_ids=finding.mcp_ids,
+            rationale=finding.summary,
+            expected_benefit="Reduce risky MCP configuration drift without deleting entries.",
+            risks=["Entry may have been intentionally disabled or left incomplete for later setup."],
+            verification_criteria=["MCP entry state matches recommendation and remains rollback-safe."],
+            priority=_priority(finding),
+            patch_hints={"action": "disable"},
+        )
+
+    if finding.mcp_ids and finding.skill_ids:
+        return Recommendation(
+            recommendation_id=rid,
+            operation=OperationType.REFINE_DESCRIPTION,
+            skill_ids=finding.skill_ids,
+            mcp_ids=finding.mcp_ids,
+            rationale=finding.summary,
+            expected_benefit="Clarify whether routing should favor skill instructions or MCP invocation.",
+            risks=["Over-narrowing skill description may hide useful triggers."],
+            verification_criteria=["Cross skill/MCP overlap confidence drops below threshold on re-audit."],
+            priority=_priority(finding),
+            patch_hints={"cross_kind_overlap": True},
+        )
 
     if finding.relation == RelationType.DUPLICATE:
         editable = [s for s in skills if s.editable]
@@ -224,6 +307,7 @@ def _recommendation_for_finding(
             recommendation_id=rid,
             operation=OperationType.DEPRECATE_SKILL if deprecate else OperationType.NO_CHANGE,
             skill_ids=[s.skill_id for s in skills],
+            mcp_ids=[m.mcp_id for m in mcp_records],
             rationale=finding.summary,
             expected_benefit="Remove exact duplicate routing noise while keeping one canonical skill.",
             risks=["Deprecating the wrong copy if scopes intentionally mirror content."],
@@ -246,6 +330,7 @@ def _recommendation_for_finding(
                 recommendation_id=rid,
                 operation=OperationType.REWRITE_INSTRUCTIONS,
                 skill_ids=finding.skill_ids,
+                mcp_ids=finding.mcp_ids,
                 rationale="Prompt-injection-like markers found in untrusted skill content.",
                 expected_benefit="Reduce risk of instruction hijack when agents load the skill.",
                 risks=["Legitimate security examples may look like injection patterns."],
@@ -261,6 +346,7 @@ def _recommendation_for_finding(
                 recommendation_id=rid,
                 operation=OperationType.FIX_STRUCTURE,
                 skill_ids=finding.skill_ids,
+                mcp_ids=finding.mcp_ids,
                 rationale=finding.summary,
                 expected_benefit="Repair broken references so progressive disclosure works.",
                 risks=["Referenced files may have been intentionally removed."],
@@ -276,6 +362,7 @@ def _recommendation_for_finding(
                 recommendation_id=rid,
                 operation=OperationType.FIX_STRUCTURE,
                 skill_ids=finding.skill_ids,
+                mcp_ids=finding.mcp_ids,
                 rationale=finding.summary,
                 expected_benefit="Restore agentskills.io frontmatter validity and discoverability.",
                 risks=["Automated fixes may need manual wording review."],
@@ -290,6 +377,7 @@ def _recommendation_for_finding(
             recommendation_id=rid,
             operation=OperationType.FIX_STRUCTURE,
             skill_ids=finding.skill_ids,
+            mcp_ids=finding.mcp_ids,
             rationale=finding.summary,
             expected_benefit="Bring skill in line with Agent Skills specification.",
             risks=["Manual content review still required."],
@@ -302,6 +390,7 @@ def _recommendation_for_finding(
             recommendation_id=rid,
             operation=OperationType.REWRITE_INSTRUCTIONS,
             skill_ids=finding.skill_ids,
+            mcp_ids=finding.mcp_ids,
             rationale=finding.summary,
             expected_benefit="Remove contradictory guidance that causes inconsistent agent behavior.",
             risks=["Over-editing may erase intentional policy differences across scopes."],
@@ -318,6 +407,7 @@ def _recommendation_for_finding(
             recommendation_id=rid,
             operation=OperationType.REFINE_DESCRIPTION,
             skill_ids=finding.skill_ids,
+            mcp_ids=finding.mcp_ids,
             rationale=finding.summary,
             expected_benefit="Lower false activation rate by narrowing trigger language.",
             risks=["Over-narrowing may reduce legitimate recalls."],
@@ -350,6 +440,7 @@ def _recommendation_for_finding(
                 recommendation_id=rid,
                 operation=OperationType.EXTRACT_SHARED_RESOURCE,
                 skill_ids=finding.skill_ids,
+                mcp_ids=finding.mcp_ids,
                 rationale=(
                     finding.summary
                     + " Prefer extracting shared references over merging on text similarity alone."
@@ -366,6 +457,7 @@ def _recommendation_for_finding(
             recommendation_id=rid,
             operation=OperationType.MERGE_SKILLS,
             skill_ids=finding.skill_ids,
+            mcp_ids=finding.mcp_ids,
             rationale=finding.summary,
             expected_benefit="Consolidate near-identical responsibilities into one skill with preserved resources.",
             risks=[
@@ -388,6 +480,7 @@ def _recommendation_for_finding(
             if any(len((s.description or "")) > 800 for s in skills)
             else OperationType.REFINE_DESCRIPTION,
             skill_ids=finding.skill_ids,
+            mcp_ids=finding.mcp_ids,
             rationale=finding.summary,
             expected_benefit="Clarify boundaries across the overlapping cluster.",
             risks=["Fragmentation can increase routing complexity."],
@@ -403,6 +496,7 @@ def _recommendation_for_finding(
             recommendation_id=rid,
             operation=OperationType.REFINE_DESCRIPTION,
             skill_ids=finding.skill_ids,
+            mcp_ids=finding.mcp_ids,
             rationale=finding.summary,
             expected_benefit="Sharpen ownership boundaries without deleting functionality.",
             risks=["Descriptions may need domain-expert wording."],
@@ -432,6 +526,7 @@ def plan_from_dict(data: dict[str, Any]) -> OptimizationPlan:
                 recommendation_id=item["recommendation_id"],
                 operation=OperationType(item["operation"]),
                 skill_ids=list(item.get("skill_ids", [])),
+                mcp_ids=list(item.get("mcp_ids", [])),
                 rationale=item.get("rationale", ""),
                 expected_benefit=item.get("expected_benefit", ""),
                 risks=list(item.get("risks", [])),
@@ -445,6 +540,7 @@ def plan_from_dict(data: dict[str, Any]) -> OptimizationPlan:
         plan_id=data["plan_id"],
         created_at=data.get("created_at", ""),
         skill_hashes=dict(data.get("skill_hashes", {})),
+        mcp_hashes=dict(data.get("mcp_hashes", {})),
         recommendations=recs,
         notes=list(data.get("notes", [])),
     )

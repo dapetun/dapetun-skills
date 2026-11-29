@@ -7,6 +7,7 @@ from pathlib import Path
 
 from skill_optimizer.apply_engine import apply_plan, create_snapshot, rollback
 from skill_optimizer.models import OperationType, OptimizationPlan, Recommendation
+from skill_optimizer.mcp_discovery import discover_mcp_servers
 from skill_optimizer.pipeline import analyze, load_skills, run_audit
 from skill_optimizer.planner import build_plan
 
@@ -138,6 +139,7 @@ def test_audit_outputs(cfg, tmp_path: Path):
     result = run_audit(cfg, out)
     for name in (
         "inventory.json",
+        "mcp-inventory.json",
         "findings.json",
         "skill-graph.json",
         "optimization-plan.json",
@@ -187,3 +189,53 @@ def test_no_change_when_only_healthy(tmp_path: Path, fixture_home: Path):
     ]
     assert not problem
     assert any(r.operation == OperationType.NO_CHANGE for r in plan.recommendations)
+
+
+def test_mcp_apply_and_rollback(cfg, fixture_project: Path):
+    mcp_path = fixture_project / ".cursor" / "mcp.json"
+    mcp_path.parent.mkdir(parents=True, exist_ok=True)
+    mcp_path.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "dup-a": {"command": "node", "args": ["same.js"]},
+                    "dup-b": {"command": "node", "args": ["same.js"]},
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    before = mcp_path.read_text(encoding="utf-8")
+    skills = load_skills(cfg)
+    mcp_records = discover_mcp_servers(cfg)
+    assert mcp_records
+    plan = OptimizationPlan(
+        plan_id="plan-mcp-disable",
+        created_at="2026-01-01T00:00:00+00:00",
+        skill_hashes={s.skill_id: s.content_sha256 for s in skills},
+        mcp_hashes={m.mcp_id: m.entry_sha256 for m in mcp_records},
+        recommendations=[
+            Recommendation(
+                recommendation_id="rec-mcp-disable",
+                operation=OperationType.DISABLE_MCP_SERVER,
+                skill_ids=[],
+                mcp_ids=[mcp_records[1].mcp_id],
+                rationale="disable duplicate",
+                expected_benefit="dedupe",
+                risks=[],
+                verification_criteria=["disabled true"],
+                priority=1,
+            )
+        ],
+    )
+    dry = apply_plan(plan, skills, cfg, dry_run=True, confirm=False)
+    assert dry.ok
+    run = apply_plan(plan, skills, cfg, dry_run=False, confirm=True)
+    assert run.ok, run.errors
+    payload = json.loads(mcp_path.read_text(encoding="utf-8"))
+    assert payload["mcpServers"]["dup-b"]["disabled"] is True
+    rb = rollback(run.snapshot_id, cfg)  # type: ignore[arg-type]
+    assert rb.ok
+    assert mcp_path.read_text(encoding="utf-8") == before

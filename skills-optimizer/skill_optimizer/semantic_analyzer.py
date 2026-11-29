@@ -166,6 +166,7 @@ def load_host_semantic_findings(
             for name in item["skill_names"]:
                 skill_ids.extend(name_to_ids.get(name, []))
         skill_ids = [sid for sid in skill_ids if sid in known]
+        mcp_ids = list(item.get("mcp_ids") or [])
         if not skill_ids and item.get("skill_names"):
             # Keep unresolved names as empty — skip
             logger.warning("Host finding skipped; unknown skills: %s", item.get("skill_names"))
@@ -195,6 +196,7 @@ def load_host_semantic_findings(
                 severity=severity,
                 confidence=float(item.get("confidence", 0.7)),
                 skill_ids=skill_ids,
+                mcp_ids=mcp_ids,
                 title=str(item.get("title") or "Host semantic finding"),
                 summary=str(item.get("summary") or ""),
                 evidence=evidence

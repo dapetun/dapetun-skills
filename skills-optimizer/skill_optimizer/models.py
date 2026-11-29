@@ -58,6 +58,9 @@ class OperationType(str, Enum):
     CHANGE_SCOPE = "CHANGE_SCOPE"
     FIX_STRUCTURE = "FIX_STRUCTURE"
     DEPRECATE_SKILL = "DEPRECATE_SKILL"
+    DISABLE_MCP_SERVER = "DISABLE_MCP_SERVER"
+    REMOVE_MCP_SERVER = "REMOVE_MCP_SERVER"
+    RESOLVE_MCP_SCOPE_SHADOW = "RESOLVE_MCP_SCOPE_SHADOW"
     NO_CHANGE = "NO_CHANGE"
 
 
@@ -135,6 +138,46 @@ class SkillRecord:
 
 
 @dataclass(slots=True)
+class McpServerRecord:
+    mcp_id: str
+    name: str
+    platform: Platform
+    scope: Scope
+    origin: Origin
+    config_path: Path
+    editable: bool
+    enabled: bool
+    transport: str
+    command: str | None = None
+    args: list[str] = field(default_factory=list)
+    url: str | None = None
+    env_keys: list[str] = field(default_factory=list)
+    entry_sha256: str = ""
+    file_sha256: str = ""
+    structural_issues: list[str] = field(default_factory=list)
+
+    def to_inventory_dict(self) -> dict[str, Any]:
+        return {
+            "mcp_id": self.mcp_id,
+            "name": self.name,
+            "platform": self.platform.value,
+            "scope": self.scope.value,
+            "origin": self.origin.value,
+            "config_path": str(self.config_path),
+            "editable": self.editable,
+            "enabled": self.enabled,
+            "transport": self.transport,
+            "command": self.command,
+            "args": self.args,
+            "url": self.url,
+            "env_keys": self.env_keys,
+            "entry_sha256": self.entry_sha256,
+            "file_sha256": self.file_sha256,
+            "structural_issues": self.structural_issues,
+        }
+
+
+@dataclass(slots=True)
 class Evidence:
     kind: str
     detail: str
@@ -151,6 +194,7 @@ class Finding:
     skill_ids: list[str]
     title: str
     summary: str
+    mcp_ids: list[str] = field(default_factory=list)
     evidence: list[Evidence] = field(default_factory=list)
     false_positive_risk: str = "low"
 
@@ -161,6 +205,7 @@ class Finding:
             "severity": self.severity.value,
             "confidence": round(self.confidence, 4),
             "skill_ids": self.skill_ids,
+            "mcp_ids": self.mcp_ids,
             "title": self.title,
             "summary": self.summary,
             "evidence": [asdict(e) for e in self.evidence],
@@ -198,6 +243,7 @@ class Recommendation:
     risks: list[str]
     verification_criteria: list[str]
     priority: int
+    mcp_ids: list[str] = field(default_factory=list)
     patch_hints: dict[str, Any] = field(default_factory=dict)
     requires_confirmation: bool = True
 
@@ -206,6 +252,7 @@ class Recommendation:
             "recommendation_id": self.recommendation_id,
             "operation": self.operation.value,
             "skill_ids": self.skill_ids,
+            "mcp_ids": self.mcp_ids,
             "rationale": self.rationale,
             "expected_benefit": self.expected_benefit,
             "risks": self.risks,
@@ -222,6 +269,7 @@ class OptimizationPlan:
     created_at: str
     skill_hashes: dict[str, str]
     recommendations: list[Recommendation]
+    mcp_hashes: dict[str, str] = field(default_factory=dict)
     notes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -229,6 +277,7 @@ class OptimizationPlan:
             "plan_id": self.plan_id,
             "created_at": self.created_at,
             "skill_hashes": self.skill_hashes,
+            "mcp_hashes": self.mcp_hashes,
             "recommendations": [r.to_dict() for r in self.recommendations],
             "notes": self.notes,
         }

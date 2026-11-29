@@ -209,6 +209,8 @@ def capability_retention(
 def validate_plan_hashes(
     plan: OptimizationPlan,
     skills: list[SkillRecord],
+    *,
+    current_mcp_hashes: dict[str, str] | None = None,
 ) -> ValidationResult:
     current = {s.skill_id: s.content_sha256 for s in skills}
     mismatches = []
@@ -217,6 +219,12 @@ def validate_plan_hashes(
             mismatches.append(f"missing:{skill_id}")
         elif current[skill_id] != digest:
             mismatches.append(f"changed:{skill_id}")
+    if current_mcp_hashes is not None:
+        for mcp_id, digest in plan.mcp_hashes.items():
+            if mcp_id not in current_mcp_hashes:
+                mismatches.append(f"missing_mcp:{mcp_id}")
+            elif current_mcp_hashes[mcp_id] != digest:
+                mismatches.append(f"changed_mcp:{mcp_id}")
     return ValidationResult(
         name="plan_hash_freshness",
         passed=not mismatches,

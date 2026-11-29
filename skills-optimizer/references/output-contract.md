@@ -21,8 +21,11 @@ Raw CLI stdout / `audit-report.md` are **inputs for the host**, not the user-fac
 | `findings.json` / `findings.static.json` | Power users | Full evidence |
 | `optimization-plan.json` | Apply step | Recommendation IDs for `--only` |
 | `inventory.json` | Catalog | What was discovered |
+| `mcp-inventory.json` | Catalog | Discovered MCP servers (`mcp.json`) |
 | `skill-graph.json` | Graph | Relations |
 | `validation-report.json` | Metrics | Only trust values marked measured |
 | `execution-manifest.json` | Apply | Last apply/rollback result |
 
 Apply never runs unless the user confirms. Snapshots live under `<project>/.skill-optimizer/snapshots/`.
+
+`findings*.json` and `optimization-plan.json` may now include both `skill_ids` and `mcp_ids`.

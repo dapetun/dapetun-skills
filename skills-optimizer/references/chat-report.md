@@ -3,6 +3,7 @@
 Speak in the **same language the user is using** in this conversation (Russian if they write Russian, English if English, etc.).
 
 Do **not** paste raw CLI stdout, long recommendation ID lists, skill_id hashes, or jargon tables as the main answer.
+Do not expose secret env values from MCP configs; only server names and key names when needed.
 
 ## Structure (always both parts)
 
@@ -22,6 +23,7 @@ Suggested subsections (adapt freely):
 
 - Что реально не так
 - Что похоже на шум / ложные срабатывания
+- Что по MCP (дубли, shadow между user/project, disabled/битые entry)
 - Что можно сделать (варианты)
 - Что я пока не трогал
 

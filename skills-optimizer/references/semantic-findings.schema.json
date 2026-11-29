@@ -37,6 +37,10 @@
             "type": "array",
             "items": { "type": "string" }
           },
+          "mcp_ids": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
           "title": { "type": "string" },
           "summary": { "type": "string" },
           "false_positive_risk": {

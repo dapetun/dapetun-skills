@@ -10,7 +10,10 @@ from skill_optimizer.cache import AnalysisCache
 from skill_optimizer.config import OptimizerConfig
 from skill_optimizer.conflict_graph import build_conflict_graph
 from skill_optimizer.discovery import discover_skills
-from skill_optimizer.models import Finding, OptimizationPlan, SkillRecord
+from skill_optimizer.mcp_analyzer import analyze_mcp_static
+from skill_optimizer.mcp_discovery import discover_mcp_servers
+from skill_optimizer.mcp_skill_overlap import analyze_skill_mcp_overlap
+from skill_optimizer.models import Finding, McpServerRecord, OptimizationPlan, SkillRecord
 from skill_optimizer.parser import build_skill_record
 from skill_optimizer.planner import build_plan
 from skill_optimizer.reporting import write_all_reports, write_json
@@ -62,27 +65,31 @@ def analyze_static_phase(
     cfg: OptimizerConfig,
     *,
     skills: list[SkillRecord] | None = None,
-) -> tuple[list[SkillRecord], list[Finding], list[dict[str, Any]], dict[str, Any]]:
+) -> tuple[list[SkillRecord], list[McpServerRecord], list[Finding], list[dict[str, Any]], dict[str, Any]]:
     """Deterministic discovery + static + heuristic semantic (no host LLM file)."""
     skills = skills if skills is not None else load_skills(cfg)
+    mcp_records = discover_mcp_servers(cfg)
     static_findings = analyze_static(skills, cfg)
+    mcp_findings = analyze_mcp_static(mcp_records, cfg)
     heuristic = analyze_heuristic_semantic(skills, cfg)
-    findings = _dedupe_findings(static_findings + heuristic)
-    clusters = build_clusters_for_host(skills, findings)
-    graph = build_conflict_graph(skills, findings, cfg)
-    return skills, findings, clusters, graph
+    cross = analyze_skill_mcp_overlap(skills, mcp_records, cfg)
+    findings = _dedupe_findings(static_findings + mcp_findings + heuristic + cross)
+    clusters = _build_host_clusters(skills, mcp_records, findings)
+    graph = build_conflict_graph(skills, findings, cfg, mcp_records=mcp_records)
+    return skills, mcp_records, findings, clusters, graph
 
 
 def analyze_merge_phase(
     cfg: OptimizerConfig,
     *,
     skills: list[SkillRecord],
+    mcp_records: list[McpServerRecord],
     static_findings: list[Finding],
     host_findings: list[Finding],
 ) -> tuple[list[Finding], dict[str, Any], OptimizationPlan]:
     findings = _dedupe_findings(static_findings + host_findings)
-    graph = build_conflict_graph(skills, findings, cfg)
-    plan = build_plan(skills, findings, cfg)
+    graph = build_conflict_graph(skills, findings, cfg, mcp_records=mcp_records)
+    plan = build_plan(skills, findings, cfg, mcp_records=mcp_records)
     return findings, graph, plan
 
 
@@ -93,23 +100,29 @@ def analyze(
     semantic_findings_path: Path | None = None,
 ) -> tuple[list[SkillRecord], list[Finding], dict[str, Any], OptimizationPlan]:
     """Full analyze: static/heuristic + optional host semantic-findings.json."""
-    skills, static_findings, _clusters, _graph = analyze_static_phase(cfg, skills=skills)
+    skills, mcp_records, static_findings, _clusters, _graph = analyze_static_phase(cfg, skills=skills)
     host: list[Finding] = []
     if semantic_findings_path is not None:
         host = load_host_semantic_findings(semantic_findings_path, skills)
     findings, graph, plan = analyze_merge_phase(
-        cfg, skills=skills, static_findings=static_findings, host_findings=host
+        cfg,
+        skills=skills,
+        mcp_records=mcp_records,
+        static_findings=static_findings,
+        host_findings=host,
     )
     return skills, findings, graph, plan
 
 
 def run_audit_static(cfg: OptimizerConfig, output_dir: Path) -> dict[str, Any]:
     """Phase static: write inventory, static findings, clusters; no final plan merge."""
-    skills, findings, clusters, graph = analyze_static_phase(cfg)
+    skills, mcp_records, findings, clusters, graph = analyze_static_phase(cfg)
     output_dir.mkdir(parents=True, exist_ok=True)
     from skill_optimizer.reporting import write_inventory
+    from skill_optimizer.reporting import write_mcp_inventory
 
     write_inventory(output_dir / "inventory.json", skills)
+    write_mcp_inventory(output_dir / "mcp-inventory.json", mcp_records)
     write_json(
         output_dir / "findings.static.json",
         {"count": len(findings), "findings": [f.to_dict() for f in findings]},
@@ -117,11 +130,12 @@ def run_audit_static(cfg: OptimizerConfig, output_dir: Path) -> dict[str, Any]:
     write_json(output_dir / "clusters.json", {"count": len(clusters), "clusters": clusters})
     write_json(output_dir / "skill-graph.partial.json", graph)
     # Also write a provisional plan from heuristics alone so audit is useful without host pass
-    plan = build_plan(skills, findings, cfg)
+    plan = build_plan(skills, findings, cfg, mcp_records=mcp_records)
     validation_results, metrics = run_validation(skills, findings, cfg, plan=plan)
     paths, chat_md = write_all_reports(
         output_dir,
         skills=skills,
+        mcp_records=mcp_records,
         findings=findings,
         graph=graph,
         plan=plan,
@@ -137,6 +151,7 @@ def run_audit_static(cfg: OptimizerConfig, output_dir: Path) -> dict[str, Any]:
     paths["findings_static"] = output_dir / "findings.static.json"
     return {
         "skills": skills,
+        "mcp_records": mcp_records,
         "findings": findings,
         "clusters": clusters,
         "graph": graph,
@@ -157,22 +172,28 @@ def run_audit_merge(
 ) -> dict[str, Any]:
     """Phase merge: combine static heuristics with host semantic-findings.json."""
     skills = load_skills(cfg)
+    mcp_records = discover_mcp_servers(cfg)
     static_path = output_dir / "findings.static.json"
     static_findings: list[Finding] = []
     if static_path.exists():
         static_findings = _findings_from_json(static_path)
     else:
-        _, static_findings, _, _ = analyze_static_phase(cfg, skills=skills)
+        _, _, static_findings, _, _ = analyze_static_phase(cfg, skills=skills)
 
     sem_path = semantic_findings_path or (output_dir / "semantic-findings.json")
     host = load_host_semantic_findings(sem_path, skills)
     findings, graph, plan = analyze_merge_phase(
-        cfg, skills=skills, static_findings=static_findings, host_findings=host
+        cfg,
+        skills=skills,
+        mcp_records=mcp_records,
+        static_findings=static_findings,
+        host_findings=host,
     )
     validation_results, metrics = run_validation(skills, findings, cfg, plan=plan)
     paths, chat_md = write_all_reports(
         output_dir,
         skills=skills,
+        mcp_records=mcp_records,
         findings=findings,
         graph=graph,
         plan=plan,
@@ -193,6 +214,7 @@ def run_audit_merge(
     )
     return {
         "skills": skills,
+        "mcp_records": mcp_records,
         "findings": findings,
         "graph": graph,
         "plan": plan,
@@ -269,11 +291,12 @@ def run_check(cfg: OptimizerConfig, skill_path: Path, output_dir: Path) -> dict[
     ]
     findings = _dedupe_findings(static_findings + heuristic)
     graph = build_conflict_graph(skills, findings, cfg)
-    plan = build_plan([record], findings, cfg)
+    plan = build_plan([record], findings, cfg, mcp_records=[])
     validation_results, metrics = run_validation([record], findings, cfg, plan=plan)
     paths, chat_md = write_all_reports(
         output_dir,
         skills=[record],
+        mcp_records=[],
         findings=findings,
         graph=graph,
         plan=plan,
@@ -331,6 +354,7 @@ def _findings_from_json(path: Path) -> list[Finding]:
                 severity=Severity(item["severity"]),
                 confidence=float(item.get("confidence", 0.5)),
                 skill_ids=list(item.get("skill_ids") or []),
+                mcp_ids=list(item.get("mcp_ids") or []),
                 title=item.get("title", ""),
                 summary=item.get("summary", ""),
                 evidence=evidence,
@@ -338,3 +362,50 @@ def _findings_from_json(path: Path) -> list[Finding]:
             )
         )
     return out
+
+
+def _build_host_clusters(
+    skills: list[SkillRecord],
+    mcp_records: list[McpServerRecord],
+    findings: list[Finding],
+) -> list[dict[str, Any]]:
+    clusters = build_clusters_for_host(skills, findings)
+    by_mcp = {m.mcp_id: m for m in mcp_records}
+    used: set[str] = set()
+    for finding in findings:
+        key = "|".join(sorted(finding.mcp_ids + finding.skill_ids))
+        if not finding.mcp_ids or key in used:
+            continue
+        used.add(key)
+        cluster_mcp = []
+        for mid in finding.mcp_ids:
+            rec = by_mcp.get(mid)
+            if rec is None:
+                continue
+            cluster_mcp.append(
+                {
+                    "mcp_id": rec.mcp_id,
+                    "name": rec.name,
+                    "scope": rec.scope.value,
+                    "platform": rec.platform.value,
+                    "config_path": str(rec.config_path),
+                    "enabled": rec.enabled,
+                    "command": rec.command,
+                    "args": rec.args[:10],
+                    "url": rec.url,
+                    "env_keys": rec.env_keys,
+                }
+            )
+        if not cluster_mcp:
+            continue
+        clusters.append(
+            {
+                "cluster_id": f"mcp-{len(clusters)+1:03d}",
+                "kind": "cross" if finding.skill_ids else "mcp",
+                "reason": finding.relation.value,
+                "seed_finding_id": finding.finding_id,
+                "skills": [c for c in finding.skill_ids],
+                "mcp_servers": cluster_mcp,
+            }
+        )
+    return clusters

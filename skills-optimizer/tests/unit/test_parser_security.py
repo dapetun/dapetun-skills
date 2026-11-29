@@ -53,4 +53,4 @@ def test_injection_detection():
 
 
 def test_jaccard_identical():
-    assert jaccard(token_set("a b c"), token_set("a b c")) == 1.0
+    assert jaccard(token_set("alpha beta gamma"), token_set("alpha beta gamma")) == 1.0

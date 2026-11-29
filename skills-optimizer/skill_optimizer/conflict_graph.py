@@ -6,7 +6,7 @@ import logging
 from typing import Any
 
 from skill_optimizer.config import OptimizerConfig
-from skill_optimizer.models import Finding, GraphEdge, RelationType, SkillRecord, severity_rank
+from skill_optimizer.models import Finding, GraphEdge, McpServerRecord, RelationType, SkillRecord, severity_rank
 
 logger = logging.getLogger(__name__)
 
@@ -15,17 +15,21 @@ def build_conflict_graph(
     skills: list[SkillRecord],
     findings: list[Finding],
     cfg: OptimizerConfig,
+    *,
+    mcp_records: list[McpServerRecord] | None = None,
 ) -> dict[str, Any]:
     weights = cfg.weights
     edges: list[GraphEdge] = []
+    mcp_records = mcp_records or []
     for finding in findings:
-        if len(finding.skill_ids) < 2:
+        members = list(finding.skill_ids) + list(finding.mcp_ids)
+        if len(members) < 2:
             # Structural single-node findings become self-edges for reporting.
-            if finding.skill_ids:
+            if members:
                 edges.append(
                     GraphEdge(
-                        source=finding.skill_ids[0],
-                        target=finding.skill_ids[0],
+                        source=members[0],
+                        target=members[0],
                         relation=finding.relation,
                         weight=_edge_weight(finding, weights),
                         finding_id=finding.finding_id,
@@ -34,8 +38,8 @@ def build_conflict_graph(
                 )
             continue
         # Fully connect members for multi-skill findings
-        for i, src in enumerate(finding.skill_ids):
-            for tgt in finding.skill_ids[i + 1 :]:
+        for i, src in enumerate(members):
+            for tgt in members[i + 1 :]:
                 edges.append(
                     GraphEdge(
                         source=src,
@@ -58,6 +62,18 @@ def build_conflict_graph(
         }
         for s in skills
     ]
+    nodes.extend(
+        {
+            "skill_id": m.mcp_id,
+            "name": m.name,
+            "platform": m.platform.value,
+            "scope": m.scope.value,
+            "editable": m.editable,
+            "path": str(m.config_path),
+            "kind": "mcp",
+        }
+        for m in mcp_records
+    )
     prioritized = sorted(
         findings,
         key=lambda f: (-severity_rank(f.severity), -f.confidence, f.finding_id),

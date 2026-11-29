@@ -9,6 +9,7 @@ from typing import Any
 
 from skill_optimizer.models import (
     Finding,
+    McpServerRecord,
     MetricsSnapshot,
     OptimizationPlan,
     SkillRecord,
@@ -37,6 +38,14 @@ def write_inventory(path: Path, skills: list[SkillRecord]) -> None:
     write_json(path, payload)
 
 
+def write_mcp_inventory(path: Path, mcp_records: list[McpServerRecord]) -> None:
+    payload = {
+        "count": len(mcp_records),
+        "servers": [m.to_inventory_dict() for m in mcp_records],
+    }
+    write_json(path, payload)
+
+
 def write_findings(path: Path, findings: list[Finding]) -> None:
     write_json(path, {"count": len(findings), "findings": [f.to_dict() for f in findings]})
 
@@ -61,6 +70,7 @@ def write_validation(
 
 def render_audit_report_md(
     skills: list[SkillRecord],
+    mcp_records: list[McpServerRecord],
     findings: list[Finding],
     plan: OptimizationPlan,
     metrics: MetricsSnapshot,
@@ -78,6 +88,7 @@ def render_audit_report_md(
     lines.append("## Summary")
     lines.append("")
     lines.append(f"- Skills inventoried: **{len(skills)}**")
+    lines.append(f"- MCP servers inventoried: **{len(mcp_records)}**")
     lines.append(f"- Findings: **{len(findings)}**")
     lines.append(f"- Recommendations: **{len(plan.recommendations)}**")
     lines.append(f"- Top actions shown: **{len(actions)}** (other signal compressed: {filtered})")
@@ -133,6 +144,8 @@ def render_audit_report_md(
         lines.append(f"- Relation: `{finding.relation.value}`")
         lines.append(f"- Confidence: {finding.confidence:.2f}")
         lines.append(f"- Skills: {', '.join(finding.skill_ids)}")
+        if finding.mcp_ids:
+            lines.append(f"- MCP: {', '.join(finding.mcp_ids)}")
         lines.append(f"- Summary: {finding.summary}")
         if finding.evidence:
             lines.append("- Evidence:")
@@ -149,6 +162,8 @@ def render_audit_report_md(
         lines.append("")
         lines.append(f"- Priority: {rec.priority}")
         lines.append(f"- Skills: {', '.join(rec.skill_ids)}")
+        if rec.mcp_ids:
+            lines.append(f"- MCP: {', '.join(rec.mcp_ids)}")
         lines.append(f"- Rationale: {rec.rationale}")
         lines.append(f"- Expected benefit: {rec.expected_benefit}")
         if rec.risks:
@@ -165,12 +180,22 @@ def render_audit_report_md(
                 f"- `{skill.name}` [{skill.platform.value}/{skill.scope.value}] "
                 f"editable={skill.editable} path=`{skill.path}`"
             )
+        if mcp_records:
+            lines.append("")
+            lines.append("### MCP Inventory")
+            lines.append("")
+            for record in mcp_records:
+                lines.append(
+                    f"- `{record.name}` [{record.platform.value}/{record.scope.value}] "
+                    f"enabled={record.enabled} path=`{record.config_path}`"
+                )
         lines.append("")
     return "\n".join(lines)
 
 
 def render_chat_report_md(
     skills: list[SkillRecord],
+    mcp_records: list[McpServerRecord],
     findings: list[Finding],
     plan: OptimizationPlan,
     metrics: MetricsSnapshot,
@@ -180,6 +205,7 @@ def render_chat_report_md(
     """Короткий отчёт для чата: Summary + Top actions + Metrics (без полного inventory)."""
     return render_audit_report_md(
         skills,
+        mcp_records,
         findings,
         plan,
         metrics,
@@ -192,6 +218,7 @@ def render_chat_report_md(
 def write_audit_report_md(
     path: Path,
     skills: list[SkillRecord],
+    mcp_records: list[McpServerRecord],
     findings: list[Finding],
     plan: OptimizationPlan,
     metrics: MetricsSnapshot,
@@ -199,7 +226,7 @@ def write_audit_report_md(
     next_step: str | None = None,
 ) -> str:
     text = render_audit_report_md(
-        skills, findings, plan, metrics, next_step=next_step
+        skills, mcp_records, findings, plan, metrics, next_step=next_step
     )
     path.write_text(text, encoding="utf-8")
     logger.info("Wrote audit report %s", path)
@@ -216,6 +243,7 @@ def write_all_reports(
     output_dir: Path,
     *,
     skills: list[SkillRecord],
+    mcp_records: list[McpServerRecord],
     findings: list[Finding],
     graph: dict[str, Any],
     plan: OptimizationPlan,
@@ -227,6 +255,7 @@ def write_all_reports(
     ensure_output_dir(output_dir)
     paths = {
         "inventory": output_dir / "inventory.json",
+        "mcp_inventory": output_dir / "mcp-inventory.json",
         "findings": output_dir / "findings.json",
         "graph": output_dir / "skill-graph.json",
         "plan": output_dir / "optimization-plan.json",
@@ -234,14 +263,15 @@ def write_all_reports(
         "validation": output_dir / "validation-report.json",
     }
     write_inventory(paths["inventory"], skills)
+    write_mcp_inventory(paths["mcp_inventory"], mcp_records)
     write_findings(paths["findings"], findings)
     write_json(paths["graph"], graph)
     write_plan(paths["plan"], plan)
     write_validation(paths["validation"], validation_results, metrics)
     write_audit_report_md(
-        paths["audit"], skills, findings, plan, metrics, next_step=next_step
+        paths["audit"], skills, mcp_records, findings, plan, metrics, next_step=next_step
     )
     chat_md = render_chat_report_md(
-        skills, findings, plan, metrics, next_step=next_step
+        skills, mcp_records, findings, plan, metrics, next_step=next_step
     )
     return paths, chat_md

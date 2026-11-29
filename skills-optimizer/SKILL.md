@@ -1,11 +1,11 @@
 ---
 name: skills-optimizer
-description: Audit, optimize, and safely maintain Agent Skills libraries across Cursor, Claude Code, Codex, and .agents paths. Use when skills duplicate, conflict, fail to activate, need restructuring, or the user asks to optimize their skill ecosystem. Prefer this skill over ad-hoc manual skill cleanup.
+description: Audit, optimize, and safely maintain Agent Skills libraries and Cursor MCP server configs. Use when skills duplicate/conflict, MCP servers shadow/duplicate, or activation/routing quality degrades.
 license: MIT
 compatibility: Requires Python 3.10+ standard library only (no pip install).
 metadata:
   author: dapetun
-  version: "0.3.0"
+  version: "0.4.0"
   homepage: https://github.com/dapetun/skills-optimizer
 ---
 
@@ -51,7 +51,7 @@ Follow `references/chat-report.md`. Do **not** paste raw CLI stdout, long `skill
 
 ## Workflow (follow in order)
 
-1. **Static audit** (deterministic):
+1. **Static audit** (deterministic, skills + MCP inventory):
 
 ```bash
 python "$SKILL_ROOT/scripts/run.py" audit --phase static --project-root . --output .skill-optimizer/out
@@ -91,17 +91,19 @@ python "$SKILL_ROOT/scripts/run.py" rollback <snapshot_id> --project-root .
 python "$SKILL_ROOT/scripts/run.py" check path/to/skill --output .skill-optimizer/out
 python "$SKILL_ROOT/scripts/run.py" plan --project-root . --output .skill-optimizer/out
 python "$SKILL_ROOT/scripts/run.py" audit --min-severity high --phase static --project-root .
+python "$SKILL_ROOT/scripts/run.py" audit --phase static --project-root . --no-mcp
 ```
 
 ## Principles
 
-1. Optimize ecosystem coherence, not skill count.
+1. Optimize ecosystem coherence, not skill/MCP count.
 2. Distinguish useful specialization from harmful duplication.
-3. Never modify builtin/plugin-cache skills.
-4. Read-only until explicit user confirmation.
+3. Never modify builtin/plugin-cache skills or plugin-runtime MCP caches.
+4. Read-only until explicit user confirmation (skills and `mcp.json`).
 5. Do not invent measured metrics; only report values from validation-report.json.
 6. Keep `AGENTS.md` / rules as related context, not skills.
 7. User-facing output is always a human short summary + detailed explanation in the user's language.
+8. Never dump MCP env secret values; report key names only. Never start MCP processes during audit.
 
 ## Outputs
 

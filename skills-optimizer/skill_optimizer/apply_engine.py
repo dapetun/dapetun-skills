@@ -12,7 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from skill_optimizer.config import OptimizerConfig
-from skill_optimizer.models import OperationType, OptimizationPlan, Recommendation, SkillRecord
+from skill_optimizer.mcp_discovery import discover_mcp_servers
+from skill_optimizer.models import McpServerRecord, OperationType, OptimizationPlan, Recommendation, SkillRecord
 from skill_optimizer.security import SecurityError, assert_editable, safe_read_text
 from skill_optimizer.textutil import sha256_text
 from skill_optimizer.validation import validate_plan_hashes
@@ -51,6 +52,7 @@ def create_snapshot(skills: list[SkillRecord], cfg: OptimizerConfig) -> str:
         "snapshot_id": snapshot_id,
         "created_at": datetime.now(timezone.utc).isoformat(),
         "skills": [],
+        "mcp_configs": [],
     }
     for skill in skills:
         if not skill.editable:
@@ -64,6 +66,22 @@ def create_snapshot(skills: list[SkillRecord], cfg: OptimizerConfig) -> str:
                 "path": str(skill.path),
                 "content_sha256": skill.content_sha256,
                 "snapshot_path": str(dest / "skill"),
+            }
+        )
+    for record in discover_mcp_servers(cfg):
+        config_path = record.config_path
+        if not config_path.exists():
+            continue
+        dest = root / "mcp" / f"{record.scope.value}_{config_path.name}"
+        if any(x.get("path") == str(config_path) for x in manifest["mcp_configs"]):
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(config_path, dest)
+        manifest["mcp_configs"].append(
+            {
+                "path": str(config_path),
+                "snapshot_path": str(dest),
+                "scope": record.scope.value,
             }
         )
     (root / "manifest.json").write_text(
@@ -96,6 +114,15 @@ def rollback(snapshot_id: str, cfg: OptimizerConfig) -> ApplyResult:
             restored.append(item["skill_id"])
         except OSError as exc:
             errors.append(f"{item['skill_id']}: {exc}")
+    for item in manifest.get("mcp_configs", []):
+        src = Path(item["snapshot_path"])
+        dest = Path(item["path"])
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src, dest)
+            restored.append(f"mcp:{dest}")
+        except OSError as exc:
+            errors.append(f"{dest}: {exc}")
     return ApplyResult(
         ok=not errors,
         dry_run=False,
@@ -256,7 +283,9 @@ def apply_plan(
     confirm: bool = False,
     recommendation_ids: list[str] | None = None,
 ) -> ApplyResult:
-    hash_check = validate_plan_hashes(plan, skills)
+    mcp_records = discover_mcp_servers(cfg)
+    mcp_hashes = {m.mcp_id: m.entry_sha256 for m in mcp_records}
+    hash_check = validate_plan_hashes(plan, skills, current_mcp_hashes=mcp_hashes)
     if not hash_check.passed:
         return ApplyResult(
             ok=False,
@@ -291,6 +320,7 @@ def apply_plan(
             _apply_recommendation(
                 rec,
                 skills,
+                mcp_records,
                 cfg,
                 result=result,
                 dry_run=dry_run,
@@ -334,6 +364,7 @@ def apply_plan(
 def _apply_recommendation(
     rec: Recommendation,
     skills: list[SkillRecord],
+    mcp_records: list[McpServerRecord],
     cfg: OptimizerConfig,
     *,
     result: ApplyResult,
@@ -347,8 +378,9 @@ def _apply_recommendation(
         return
 
     targets = [_skill_by_id(skills, sid) for sid in rec.skill_ids]
+    mcp_targets = [m for m in mcp_records if m.mcp_id in rec.mcp_ids]
     targets = [t for t in targets if t is not None]
-    if not targets:
+    if not targets and not mcp_targets:
         result.skipped.append(rec.recommendation_id)
         return
 
@@ -377,6 +409,14 @@ def _apply_recommendation(
                 if not dry_run and d2["changed"]:
                     _write_via_staging(other.skill_md_path, dep, staging)
             result.applied.append(rec.recommendation_id)
+            return
+
+        if rec.operation in {
+            OperationType.DISABLE_MCP_SERVER,
+            OperationType.REMOVE_MCP_SERVER,
+            OperationType.RESOLVE_MCP_SCOPE_SHADOW,
+        }:
+            _apply_mcp_operation(rec, mcp_targets, dry_run=dry_run, staging=staging, result=result)
             return
 
         # Single-target ops (apply to editable skills only)
@@ -446,3 +486,56 @@ def _apply_recommendation(
         result.ok = False
         result.errors.append(f"{rec.recommendation_id}: {exc}")
         raise
+
+
+def _apply_mcp_operation(
+    rec: Recommendation,
+    targets: list[McpServerRecord],
+    *,
+    dry_run: bool,
+    staging: Path,
+    result: ApplyResult,
+) -> None:
+    keep_mcp_id = (rec.patch_hints or {}).get("keep_mcp_id")
+    prefer_mcp_id = (rec.patch_hints or {}).get("prefer_mcp_id")
+    for target in targets:
+        if not target.editable:
+            result.skipped.append(f"{rec.recommendation_id}:{target.mcp_id}:not-editable")
+            continue
+        if keep_mcp_id and target.mcp_id == keep_mcp_id:
+            result.skipped.append(f"{rec.recommendation_id}:{target.mcp_id}:keep")
+            continue
+        if prefer_mcp_id and target.mcp_id == prefer_mcp_id:
+            result.skipped.append(f"{rec.recommendation_id}:{target.mcp_id}:prefer")
+            continue
+        raw = target.config_path.read_text(encoding="utf-8")
+        payload = json.loads(raw)
+        servers = payload.get("mcpServers")
+        if not isinstance(servers, dict) or target.name not in servers:
+            result.skipped.append(f"{rec.recommendation_id}:{target.mcp_id}:missing-entry")
+            continue
+        original = json.dumps(servers[target.name], ensure_ascii=False, sort_keys=True)
+        if rec.operation == OperationType.REMOVE_MCP_SERVER:
+            del servers[target.name]
+        elif rec.operation in {
+            OperationType.DISABLE_MCP_SERVER,
+            OperationType.RESOLVE_MCP_SCOPE_SHADOW,
+        }:
+            entry = servers[target.name]
+            if isinstance(entry, dict):
+                entry["disabled"] = True
+                servers[target.name] = entry
+        new_raw = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+        result.diffs.append(
+            {
+                "mcp_id": target.mcp_id,
+                "path": str(target.config_path),
+                "operation": rec.operation.value,
+                "old_sha256": sha256_text(original),
+                "new_sha256": sha256_text(new_raw),
+                "changed": raw != new_raw,
+            }
+        )
+        if not dry_run and raw != new_raw:
+            _write_via_staging(target.config_path, new_raw, staging)
+        result.applied.append(f"{rec.recommendation_id}:{target.mcp_id}")

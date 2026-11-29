@@ -89,6 +89,7 @@ reporting:
   min_severity: medium
   formats:
     - inventory.json
+    - mcp-inventory.json
     - findings.json
     - skill-graph.json
     - optimization-plan.json
@@ -97,3 +98,21 @@ reporting:
     - execution-manifest.json
     - clusters.json
     - semantic-findings.json
+
+mcp:
+  enabled: true
+  platforms:
+    - cursor
+  roots:
+    cursor_user: "{home}/.cursor/mcp.json"
+    cursor_project: "{project}/.cursor/mcp.json"
+  thresholds:
+    skill_overlap_jaccard: 0.45
+  apply:
+    allow_edit_scopes:
+      - user
+      - project
+    operations:
+      - DISABLE_MCP_SERVER
+      - REMOVE_MCP_SERVER
+      - RESOLVE_MCP_SCOPE_SHADOW
