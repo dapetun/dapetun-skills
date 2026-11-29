@@ -1,11 +1,11 @@
-# Cursor Model Orchestrator — routing policy (v1 — Cursor models only)
+# Cursor Model Orchestrator — routing policy (v2 — Cursor + Qwen MCP)
 # Logical model keys resolve via config/models.generated.yaml
 #
-# Doctrine: recommend only from the weekly Cursor models pool
-# (Composer 2.5 standard, Grok 4.7 standard, Auto Cost).
-# Third-party models are never in the matrix; one paid turn needs HITL.
+# Doctrine: Grok 4.7 (effort=high, not Fast) dispatches work to Composer
+# and/or Qwen Plus via MCP (cursor-qwen-orchestrator). Third-party Cursor
+# prepaid models are never in the matrix; one paid turn needs HITL.
 
-version: 2
+version: 3
 
 defaults:
   mode: balance
@@ -13,34 +13,76 @@ defaults:
   workflow: plan_then_approve
   daily_driver: auto_cost_or_composer
   explain_every_route: true
-  doctrine: planner_executor
+  doctrine: planner_dispatch
   # Fast burns the weekly pool faster; recommend standard unless user asks Fast/500k.
   prefer_standard_speed: true
+  # Template is default; dispatcher may deviate when insufficient (state why in почему).
+  allow_template_deviation: true
 
-# Planner / executor split inside the Cursor pool
+# Planner / dispatcher → Composer or Qwen executor
 doctrine:
-  name: planner_executor
-  # Grok: plans, specs, science/paper Q&A. Composer: file edits and routine agent work.
+  name: planner_dispatch
+  # Grok: plans, specs, chooses executor. Composer: local Cursor file ops.
+  # Qwen MCP: heavy analysis/review/research/implement without burning Cursor pool.
   never_third_party_in_matrix: true
   never_recommend_fast_unless_asked: true
   never_recommend_500k_unless_asked: true
+  dispatcher_default: cursor.grok_flagship
   executor_default: cursor.composer
-  executor_quality: cursor.composer   # UI and code both on Composer standard
+  executor_quality: cursor.composer
+  executor_qwen: qwen.plus
   planner_default: cursor.grok_flagship
   planner_hard: cursor.grok_flagship
   planner_max: cursor.grok_flagship
   routine_default: cursor.auto_cost   # Plus has no Auto → fall back to composer
+  mcp_server: cursor-qwen-orchestrator
+  qwen_health_tool: qwen_health
+  allow_template_deviation: true
   handoff_ru: >
-    После approve переключи чат на Composer 2.5 standard (не Fast)
-    и выполни план пошагово. План должен быть достаточно подробным
-    для Composer (файлы, шаги, критерии done).
+    После approve: если исполнитель=composer — переключи чат на Composer 2.5
+    standard (не Fast) и выполни план. Если исполнитель=qwen — останься в
+    Cursor IDE и вызови MCP cursor-qwen-orchestrator (qwen_run / session_*);
+    не уходи в Qwen Code CLI.
+  exhausted_handoff_ru: >
+    Пул Cursor на исходе: чат-шелл = Composer 2.5 standard (тонкий), почти вся
+    работа через MCP Qwen. Не открывай Qwen Code отдельно.
   model_ids:
     composer_standard: composer-2.5[fast=false]
-    grok_standard: grok-4.7[fast=false]
+    grok_dispatcher: grok-4.7[fast=false,effort=high]
+    grok_standard: grok-4.7[fast=false,effort=high]
     auto_cost: Auto
+    qwen_plus: qwen-subscription  # auth type; concrete model from qwen_health
+
+# Default executor template (dispatcher may deviate)
+executor_template:
+  quick_edit: composer
+  default_code: composer
+  cursor_meta: composer
+  docs_office: composer
+  research_docs: qwen
+  science_stats: qwen
+  paper: qwen
+  frontend_design: composer
+  refactor_architecture: composer
+  long_agent: qwen
+  parallel_roles: qwen
+  # Prefer Qwen for review/research/heavy implement; Composer for tiny local edits.
+  force_qwen_if:
+    - независим.*ревью
+    - через qwen
+    - qwen_run
+    - qwen-reviewer
+    - qwen-researcher
+    - qwen-implementer
+    - длинн.*анализ
+  force_composer_if:
+    - только composer
+    - локальн.*патч
+    - apply_patch
 
 hitl:
   # Any explicit third-party pin (Claude/GPT/Gemini/Muse/Fable) or paid override phrase.
+  # Qwen via existing Plus subscription does NOT require HITL.
   require_confirm_for:
     - third_party_pin
     - paid_override_phrase
@@ -59,8 +101,8 @@ budget:
   source: config/budget.yaml
   sync_script: scripts/sync_budget.py
   sync_ttl_minutes: 60
-  on_exhausted: force_eco
-  on_warn_ratio: warn_and_prefer_composer
+  on_exhausted: force_qwen_shell
+  on_warn_ratio: warn_and_prefer_qwen
   override_phrases_ru:
     - разреши дорогие модели
     - /max force
@@ -70,40 +112,44 @@ budget:
   # Prefer live weekly Cursor-pool % when sync confirms a field; else unknown.
   spend_field: unknown
 
-# Shared Cursor-only matrix for: /eco, pool exhausted, hard-block@warn_ratio (no override).
+# When Cursor weekly pool is warn/exhausted: thin Composer shell + Qwen MCP (no HITL).
 exhausted_policy:
-  pool: cursor
-  same_as: eco
+  pool: cursor_shell_plus_qwen
+  same_as: eco_qwen
+  auto_executor: qwen
+  require_hitl: false
+  chat_model: cursor.composer
   triggers:
     - slash_eco
     - pool_exhausted
     - hard_block_at_warn_ratio
   display_rule: >
-    [route] must show mode=eco or budget=exhausted|warn and a Cursor display name —
-    never a third-party model name from the matrix.
+    [route] must show budget=exhausted|warn, model=Composer 2.5 standard (shell),
+    исполнитель=qwen, and qwen_model from qwen_health when known.
+    Never claim the Cursor chat model *is* Qwen — MCP does the work.
   warnings_ru:
     science_stats: >
-      Недельный пул Cursor на исходе или eco — ответ на Composer 2.5 standard.
-      Перепроверь цифры, формулы и статистические выводы.
+      Пул Cursor на исходе — исполнение через Qwen MCP; чат-шелл Composer.
+      Перепроверь цифры и выводы после ответа Qwen.
     paper: >
-      Пул Cursor / eco — текст на Composer 2.5 standard (риск качества vs Grok).
+      Пул Cursor / warn — текст/анализ через Qwen MCP (шелл Composer).
     frontend_design: >
-      Пул Cursor / eco — UI на Composer 2.5 standard.
+      Пул Cursor / warn — UI-реализация через Qwen MCP или Composer по выбору диспетчера.
     refactor_architecture: >
-      Пул Cursor / eco — рефакторинг на Composer 2.5 standard.
+      Пул Cursor / warn — рефакторинг через Qwen MCP; шелл Composer только для тонкого glue.
     long_agent: >
-      Пул Cursor / eco — длинная сессия на Composer; plan → approve.
+      Пул Cursor / warn — длинная работа через Qwen sessions; не открывай Qwen Code CLI.
   matrix:
-    quick_edit: cursor.composer
-    default_code: cursor.composer
-    research_docs: cursor.composer
+    quick_edit: qwen.plus
+    default_code: qwen.plus
+    research_docs: qwen.plus
     cursor_meta: cursor.composer
-    docs_office: cursor.composer  # if academic → use paper row
-    frontend_design: cursor.composer
-    paper: cursor.composer
-    science_stats: cursor.composer
-    refactor_architecture: cursor.composer
-    long_agent: cursor.composer
+    docs_office: qwen.plus
+    frontend_design: qwen.plus
+    paper: qwen.plus
+    science_stats: qwen.plus
+    refactor_architecture: qwen.plus
+    long_agent: qwen.plus
     parallel_roles: role_map_exhausted
 
 modes:
@@ -280,12 +326,14 @@ tiers:
       scientist: cursor.grok_flagship
     role_map_exhausted:
       planner: cursor.composer
-      coder: cursor.composer
-      reviewer: cursor.composer
-      researcher: cursor.composer
-      verifier: cursor.composer
-      scientist: cursor.composer
-    notes: Advise role map only — never spawn. All roles stay in Cursor pool.
+      coder: qwen.plus
+      reviewer: qwen.plus
+      researcher: qwen.plus
+      verifier: qwen.plus
+      scientist: qwen.plus
+    notes: >
+      Advise role map only — never spawn. On exhausted, coder/reviewer/researcher
+      go to Qwen MCP; planner shell stays Composer.
 
 project_type_nudges:
   ds:

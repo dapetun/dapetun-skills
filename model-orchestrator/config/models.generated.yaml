@@ -27,14 +27,27 @@ logical:
     prefer_variant: standard
     subagent_id: composer-2.5[fast=false]
   cursor.grok_flagship:
-    display: Grok 4.7
+    display: Grok 4.7 (effort=high, not Fast)
     pool: cursor
     candidates:
     - Grok 4.7
     - Grok 4.6
     - Grok 4.5
     prefer_variant: standard
-    subagent_id: grok-4.7[fast=false]
+    prefer_effort: high
+    never_fast: true
+    subagent_id: grok-4.7[fast=false,effort=high]
+  qwen.plus:
+    display: Qwen Plus (MCP cursor-qwen-orchestrator)
+    pool: qwen_subscription
+    candidates:
+    - qwen3-coder-plus
+    - qwen3-coder-flash
+    - coder-model
+    - vision-model
+    mcp_server: cursor-qwen-orchestrator
+    auth_type: qwen-subscription
+    notes: Concrete model id from qwen_health.availableModels; do not invent ids.
 cursor_models_pool:
 - name: Grok 4.7
   provider: Cursor
